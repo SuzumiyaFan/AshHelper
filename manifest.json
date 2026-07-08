@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "AshHelper",
+  "version": "0.1.0",
+  "description": "aish123.vip 自动跳转/领奖/签到 + 论坛搜索助手",
+  "permissions": ["alarms", "storage", "notifications", "tabs"],
+  "host_permissions": ["https://www.aish123.vip/*"],
+  "options_ui": {
+    "page": "src/options/options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "打开 AshHelper"
+  },
+  "background": {
+    "service_worker": "src/background/service-worker.ts",
+    "type": "module"
+  },
+  "icons": {
+    "16": "public/icons/icon16.png",
+    "48": "public/icons/icon48.png",
+    "128": "public/icons/icon128.png"
+  }
+}

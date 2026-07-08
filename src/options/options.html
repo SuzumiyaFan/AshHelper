@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AshHelper</title>
+    <link rel="stylesheet" href="./options.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>AshHelper</h1>
+      <nav class="tabs">
+        <button class="tab active" data-tab="settings">设置</button>
+        <button class="tab" data-tab="search">论坛搜索</button>
+        <button class="tab" data-tab="logs">运行日志</button>
+      </nav>
+    </header>
+
+    <div id="alert" class="alert hidden"></div>
+
+    <!-- 设置 tab -->
+    <section class="panel" data-panel="settings">
+      <div class="card">
+        <h2>总开关</h2>
+        <div class="row">
+          <label class="switch">
+            <input id="enabled" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+          <div>
+            <div id="enabledLabel"><strong>已启用</strong> · 跳转 / 领奖 / 签到 按配置运行</div>
+            <div class="muted" style="font-size: 12px; margin-top: 2px;">
+              关闭后插件只检查登录态，不跑任何定时任务
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>运行状态</h2>
+        <div class="status-row">
+          <span id="status" class="status status-ok">运行中</span>
+          <span class="muted" id="statusMeta"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>立即检查</h2>
+        <p class="muted" style="font-size:12px;margin-top:0;">启动后自动执行一次，也可手动触发。</p>
+        <div class="check-grid">
+          <div class="check-item">
+            <span class="check-label">登录</span>
+            <span id="checkLogin" class="check-pill check-idle">未检查</span>
+          </div>
+          <div class="check-item">
+            <span class="check-label">签到</span>
+            <span id="checkSign" class="check-pill check-idle">未检查</span>
+            <div class="check-meta" id="checkSignMeta"></div>
+          </div>
+          <div class="check-item">
+            <span class="check-label">领奖</span>
+            <span id="checkClaim" class="check-pill check-idle">未检查</span>
+            <div class="check-meta" id="checkClaimMeta"></div>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="manualCheck" class="primary">立即检查</button>
+          <span class="muted" id="checkMeta" style="font-size:12px;"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>基础配置</h2>
+        <label>
+          <span>站点 URL（所有功能基于此地址）</span>
+          <input id="baseUrl" type="url" placeholder="https://www.aish123.vip" />
+        </label>
+        <fieldset class="row-group">
+          <legend>自动登录凭据（失去登录态后自动重登）</legend>
+          <label>
+            <span>用户名</span>
+            <input id="loginUsername" type="text" autocomplete="username" />
+          </label>
+          <label>
+            <span>密码</span>
+            <input id="loginPassword" type="password" autocomplete="current-password" />
+          </label>
+        </fieldset>
+        <div class="actions">
+          <button id="save" class="primary">保存配置</button>
+          <span id="savedHint" class="hint"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>快速操作</h2>
+        <div class="actions">
+          <button id="openExtensions">在扩展管理页打开</button>
+          <button id="clearLog" class="ghost">清空日志</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 搜索 tab -->
+    <section class="panel hidden" data-panel="search">
+      <div class="search-grid">
+        <aside class="search-side">
+          <div class="card">
+            <h2>配置选项</h2>
+            <div class="config-item">
+              <label>论坛类型</label>
+              <div class="radio-group">
+                <label class="radio-item">
+                  <input type="radio" name="forumType" value="12" checked />
+                  <span>楼凤 (fid=12)</span>
+                </label>
+                <label class="radio-item">
+                  <input type="radio" name="forumType" value="13" />
+                  <span>场所 (fid=13)</span>
+                </label>
+              </div>
+            </div>
+            <div class="config-item">
+              <label>搜索页数</label>
+              <input id="pageCount" type="number" min="1" value="10" />
+            </div>
+            <div class="config-item">
+              <label>每页重试次数</label>
+              <input id="retryCount" type="number" min="1" value="3" />
+            </div>
+            <div class="config-item">
+              <label>重试等待（毫秒）</label>
+              <input id="loadTimeout" type="number" min="1000" max="10000" step="500" value="2000" />
+            </div>
+          </div>
+        </aside>
+
+        <main class="search-main">
+          <div class="card">
+            <div class="search-bar">
+              <input id="searchInput" type="text" placeholder="输入搜索关键词（可空，空则匹配所有）" />
+              <button id="searchButton" class="primary">开始搜索</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>状态</h2>
+            <div class="status-grid">
+              <div>当前状态：<span id="currentStatus">就绪</span></div>
+              <div>已搜索页数：<span id="searchedPages">0</span></div>
+              <div>找到结果数：<span id="foundResults">0</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>结果</h2>
+            <div id="searchLoading" class="loading">搜索中…</div>
+            <ul id="searchResults" class="results"></ul>
+          </div>
+        </main>
+      </div>
+    </section>
+
+    <!-- 日志 tab -->
+    <section class="panel hidden" data-panel="logs">
+      <div class="card">
+        <h2>运行日志（最近 200 条）</h2>
+        <ul id="logList" class="log-list"></ul>
+      </div>
+    </section>
+
+    <script type="module" src="./options.ts"></script>
+  </body>
+</html>
