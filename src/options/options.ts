@@ -241,7 +241,9 @@ function renderResults(results: SearchResult[]): void {
 
 async function startSearch(): Promise<void> {
   const keyword = ($('searchInput') as HTMLInputElement).value.trim()
+  const appConfig = await getConfig()
   const config = {
+    baseUrl: appConfig.baseUrl,
     forumType: Number(
       document.querySelector<HTMLInputElement>('input[name="forumType"]:checked')!.value
     ),
@@ -254,7 +256,12 @@ async function startSearch(): Promise<void> {
     return
   }
 
-  await chrome.storage.local.set(config)
+  await chrome.storage.local.set({
+    forumType: config.forumType,
+    pageCount: config.pageCount,
+    retryCount: config.retryCount,
+    loadTimeout: config.loadTimeout
+  })
 
   $('searchLoading').classList.add('active')
   ;($('searchButton') as HTMLButtonElement).disabled = true

@@ -76,9 +76,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.action === 'startSearch') {
     void (async () => {
       try {
+        const appConfig = await getConfig()
+        const searchConfig: SearchConfig = {
+          ...(msg.config as Omit<SearchConfig, 'baseUrl'>),
+          baseUrl: appConfig.baseUrl
+        }
         const result = await runSearch(
           msg.keyword ?? '',
-          msg.config as SearchConfig,
+          searchConfig,
           msg.statusTabId
         )
         sendResponse(result)

@@ -22,6 +22,22 @@ export async function clearSignSchedule(): Promise<void> {
   await chrome.alarms.clear('sign')
 }
 
+/**
+ * Compute the next 00:05 wall-clock instant in `timeZone` that is strictly after `nowMs`.
+ * Used after a successful sign-in (where today is already done) so the next alarm lands on
+ * the following day at the configured sign-in window in the user's timezone.
+ */
+export function nextSignTarget(timeZone: string, nowMs: number = Date.now()): number {
+  const today = todayInZone(nowMs, timeZone)
+  const todayDone = (current: string) => current === today
+  // 优先：今天的 00:05（如果尚未过）→ 否则明天的 00:05
+  const todayAt = todayTarget(timeZone, nowMs)
+  if (todayAt > nowMs && !todayDone(todayInZone(todayAt, timeZone))) {
+    return todayAt
+  }
+  return nextDayTarget(timeZone, nowMs)
+}
+
 export async function initializeSignSchedule(timeZone: string): Promise<void> {
   const state = await getState()
   const now = Date.now()

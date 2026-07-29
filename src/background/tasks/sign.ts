@@ -4,7 +4,7 @@ import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
 import { withRetry } from '../retry'
-import { rescheduleSign } from './sign-schedule'
+import { rescheduleSign, nextSignTarget } from './sign-schedule'
 import { runLogin } from './login'
 import type { SignStatus } from '../../shared/types'
 
@@ -34,8 +34,8 @@ export async function runSign(): Promise<SignResult> {
     const nextRecord = pruneRecord(state.dailySignRecord, today)
     nextRecord[today] = 'success'
     await setState({ dailySignRecord: nextRecord })
-    const tomorrow = nextDayInZone((await getConfig()).timezone)
-    await rescheduleSign(tomorrow.getTime())
+    const tomorrow = nextSignTarget((await getConfig()).timezone)
+    await rescheduleSign(tomorrow)
     return 'success'
   }
 
@@ -124,10 +124,4 @@ function todayInZone(timeZone: string): string {
     month: '2-digit',
     day: '2-digit'
   }).format(new Date())
-}
-
-function nextDayInZone(timeZone: string): Date {
-  const today = todayInZone(timeZone)
-  const todayMs = Date.parse(today + 'T00:00:00Z')
-  return new Date(todayMs + 24 * 3_600_000)
 }
