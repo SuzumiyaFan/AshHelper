@@ -816,6 +816,20 @@ export async function clearSignSchedule(): Promise<void> {
   await chrome.alarms.clear('sign')
 }
 
+/**
+ * Compute the next 00:05 wall-clock instant in `timeZone` that is strictly after `nowMs`.
+ * Used after a successful sign-in (where today is already done) so the next alarm lands on
+ * the following day at the configured sign-in window in the user's timezone.
+ */
+export function nextSignTarget(timeZone: string, nowMs: number = Date.now()): number {
+  const today = todayInZone(nowMs, timeZone)
+  const todayAt = todayTarget(timeZone, nowMs)
+  if (todayAt > nowMs && todayInZone(todayAt, timeZone) === today) {
+    return todayAt
+  }
+  return nextDayTarget(timeZone, nowMs)
+}
+
 export async function initializeSignSchedule(timeZone: string): Promise<void> {
   const state = await getState()
   const now = Date.now()
@@ -894,7 +908,7 @@ import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
 import { withRetry } from '../retry'
-import { rescheduleSign } from './sign-schedule'
+import { rescheduleSign, nextSignTarget } from './sign-schedule'
 import { runLogin } from './login'
 import type { SignStatus } from '../../shared/types'
 
@@ -924,8 +938,8 @@ export async function runSign(): Promise<SignResult> {
     const nextRecord = pruneRecord(state.dailySignRecord, today)
     nextRecord[today] = 'success'
     await setState({ dailySignRecord: nextRecord })
-    const tomorrow = nextDayInZone((await getConfig()).timezone)
-    await rescheduleSign(tomorrow.getTime())
+    const tomorrow = nextSignTarget((await getConfig()).timezone)
+    await rescheduleSign(tomorrow)
     return 'success'
   }
 
@@ -1014,12 +1028,6 @@ function todayInZone(timeZone: string): string {
     month: '2-digit',
     day: '2-digit'
   }).format(new Date())
-}
-
-function nextDayInZone(timeZone: string): Date {
-  const today = todayInZone(timeZone)
-  const todayMs = Date.parse(today + 'T00:00:00Z')
-  return new Date(todayMs + 24 * 3_600_000)
 }
 ```
 
@@ -2962,6 +2970,7 @@ Every behaviour in the original codebase maps to a task:
 |---|---|
 | Master `enabled` switch + paused state | 3 (storage), 11 (service-worker), 13 (options) |
 | Dynamic alarm rescheduling for claim / sign | 5, 6 |
+| Timezone-correct next-sign target (avoid "today UTC + 24h" off-by-8h bug) | 6 (uses `nextSignTarget(timeZone, now)` from sign-schedule.ts) |
 | Auto-login (no toggle) on login-lost | 7 |
 | Pause + degraded-mode login check + desktop notifications | 8, 11 |
 | Manual "立即检查" with `CheckReport` | 11, 13 |
