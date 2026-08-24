@@ -16,6 +16,7 @@ export interface State {
   dailySignRecord: Record<string, SignStatus>
   notLoggedInSince?: number
   loginCheckFailCount?: number
+  loginBlockedReason?: string
   installId: string
 }
 

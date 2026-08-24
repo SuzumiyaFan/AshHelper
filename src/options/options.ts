@@ -1,5 +1,6 @@
 import type { CheckReport, Config, LogEntry, State } from '../shared/types'
 import { DEFAULT_CONFIG, DEFAULT_STATE } from '../shared/defaults'
+import { resolveLoginView } from '../shared/login-view'
 
 const CHECK_LABELS: Record<CheckReport['login'] | CheckReport['sign'] | CheckReport['claim'], string> = {
   success: '成功',
@@ -43,6 +44,15 @@ function applyReport(report: CheckReport | null): void {
   claimEl.textContent = CHECK_LABELS[report.claim]
   claimEl.className = `check-pill ${pillClassFor(report.claim)}`
   metaEl.textContent = `最近检查：${new Date(report.ts).toLocaleString()} · 触发：${report.trigger}`
+}
+
+function applyLoginView(state: State, report: CheckReport | null): void {
+  const view = resolveLoginView({ state, report })
+  const loginEl = $('checkLogin')
+
+  loginEl.textContent = CHECK_LABELS[view.status]
+  loginEl.className = `check-pill ${pillClassFor(view.status)}`
+  if (view.meta) $('checkMeta').textContent = view.meta
 }
 
 function applySchedule(state: State): void {
@@ -125,6 +135,14 @@ function renderStatus(state: State): void {
   const status = $('status')
   const alert = $('alert')
   const meta = $('statusMeta')
+  if (state.loginBlockedReason) {
+    status.textContent = '自动登录已停止'
+    status.className = 'status status-warn'
+    alert.textContent = `${state.loginBlockedReason}。请修正凭据后手动执行“立即检查”。`
+    alert.classList.remove('hidden')
+    meta.textContent = '等待手动检查'
+    return
+  }
   if (state.notLoggedInSince) {
     status.textContent = '已暂停'
     status.className = 'status status-warn'
@@ -352,6 +370,7 @@ async function refreshAll(): Promise<void> {
   renderLog(log)
   renderSearchConfig(searchCfg)
   applyReport(report)
+  applyLoginView(state, report)
   applySchedule(state)
 }
 

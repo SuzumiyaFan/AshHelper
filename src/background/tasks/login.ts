@@ -2,10 +2,14 @@ import { getConfig, setState } from '../storage'
 import { logger } from '../logger'
 import { withRetry } from '../retry'
 import { FetchError } from '../errors'
+import { clearFormhashCache } from '../formhash'
+import { isAuthenticatedPage } from '../login-detect'
+import { blockAutoLogin } from '../login-block'
+import { extractLoginBlockedReason } from '../login-response'
 
 const FORM_HASH_REGEX = /name=["']formhash["']\s+value=["']([a-f0-9]{8})["']/i
 
-export type LoginResult = 'success' | 'failed' | 'noCredentials'
+export type LoginResult = 'success' | 'failed' | 'noCredentials' | 'blocked'
 
 export async function runLogin(): Promise<LoginResult> {
   const config = await getConfig()
@@ -18,8 +22,9 @@ export async function runLogin(): Promise<LoginResult> {
   const loginPageUrl = `${base}/member.php?mod=logging&action=login`
   const loginApi = `${base}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1`
   const homeUrl = `${base}/forum.php`
+  const verifyUrl = `${base}/plugin.php?id=dsu_paulsign:sign`
 
-  const result = await withRetry<boolean>(async () => {
+  const result = await withRetry<boolean | 'blocked'>(async () => {
     const formhash = await fetchLoginFormhash(loginPageUrl)
     if (!formhash) {
       logger.warn('login：无法获取 formhash')
@@ -56,9 +61,14 @@ export async function runLogin(): Promise<LoginResult> {
       throw FetchError(e)
     }
 
-    await resp.text().catch(() => '')
+    const responseText = await resp.text().catch(() => '')
+    const blockedReason = extractLoginBlockedReason(responseText)
+    if (blockedReason) {
+      await blockAutoLogin(blockedReason)
+      return 'blocked'
+    }
 
-    const verified = await verifyLoggedIn(homeUrl)
+    const verified = await verifyLoggedIn(verifyUrl)
     if (!verified) {
       logger.warn('login：POST 成功但仍处于未登录态（密码或 formhash 可能错）')
       return false
@@ -66,8 +76,16 @@ export async function runLogin(): Promise<LoginResult> {
     return true
   }, 2, 30_000)
 
+  if (result === 'blocked') return 'blocked'
+
   if (result === true) {
-    await setState({ lastLoginAt: Date.now(), notLoggedInSince: undefined, loginCheckFailCount: undefined })
+    await clearFormhashCache()
+    await setState({
+      lastLoginAt: Date.now(),
+      notLoggedInSince: undefined,
+      loginCheckFailCount: undefined,
+      loginBlockedReason: undefined
+    })
     logger.info('login：✓ 自动登录成功')
     return 'success'
   }
@@ -94,21 +112,24 @@ async function fetchLoginFormhash(url: string): Promise<string | null> {
   return m ? m[1] : null
 }
 
-async function verifyLoggedIn(homeUrl: string): Promise<boolean> {
+async function verifyLoggedIn(verifyUrl: string): Promise<boolean> {
   try {
-    const resp = await fetch(homeUrl, {
+    const resp = await fetch(verifyUrl, {
       credentials: 'include',
       headers: { accept: 'text/html,*/*;q=0.8' }
     })
     const html = await resp.text()
-    return !isLoginPageHtml(html)
-  } catch {
+    const isAuthenticated = isAuthenticatedPage(html)
+    if (!isAuthenticated) {
+      logger.warn('login：登录后验证失败，签到页无有效登录态', {
+        htmlLen: html.length,
+        head: html.slice(0, 200),
+        tail: html.slice(-200)
+      })
+    }
+    return isAuthenticated
+  } catch (error) {
+    logger.warn('login：登录后验证请求失败', { error: String(error) })
     return false
   }
-}
-
-function isLoginPageHtml(html: string): boolean {
-  return /<form[^>]+name=["']login["']/i.test(html) ||
-    /<input[^>]+name=["']loginfield["']/i.test(html) ||
-    /action=["']\.?\/member\.php\?mod=logging&action=login["']/i.test(html)
 }

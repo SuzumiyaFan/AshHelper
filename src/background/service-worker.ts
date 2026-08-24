@@ -9,20 +9,26 @@ import { logger } from './logger'
 import { isLoginPage } from './login-detect'
 import { runSearch, type SearchConfig } from './search'
 import type { CheckReport } from '../shared/types'
+import { clearLoginBlock } from './login-block'
 
 export {}
 
 chrome.runtime.onInstalled.addListener(async () => {
   await initialize()
   const config = await getConfig()
-  if (config.enabled) {
+  const state = await getState()
+  if (config.enabled && !state.loginBlockedReason) {
     await runImmediateCheck('startup')
   }
 })
 
 chrome.runtime.onStartup.addListener(async () => {
   await initialize()
-  await runImmediateCheck('startup')
+  const config = await getConfig()
+  const state = await getState()
+  if (config.enabled && !state.loginBlockedReason) {
+    await runImmediateCheck('startup')
+  }
 })
 
 chrome.action.onClicked.addListener(() => {
@@ -32,6 +38,9 @@ chrome.action.onClicked.addListener(() => {
 chrome.alarms.onAlarm.addListener(alarm => {
   void (async () => {
     try {
+      const state = await getState()
+      if (state.loginBlockedReason) return
+
       console.info(`[AshHelper] alarm 触发: ${alarm.name}`)
       switch (alarm.name) {
         case 'claim':
@@ -62,7 +71,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const nextEnabled = snapshot?.enabled
         await reconcileAlarmsWithConfig()
         if (prevEnabled === false && nextEnabled === true) {
-          await runImmediateCheck()
+          await runImmediateCheck('alarm')
         }
         sendResponse({ ok: true })
       } catch (e) {
@@ -131,7 +140,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       await reconcileAlarmsWithConfig()
       if (prev === next) return
       if (!prev && next) {
-        await runImmediateCheck()
+        await runImmediateCheck('alarm')
       }
     } catch (e) {
       console.error('[AshHelper] 配置变更处理失败', e)
@@ -141,6 +150,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 async function reconcileAlarmsWithConfig(): Promise<void> {
   const state = await getState()
+  if (state.loginBlockedReason) {
+    await clearAllAlarms()
+    return
+  }
   if (state.notLoggedInSince) return
   await clearAllAlarms()
   await createAllAlarms()
@@ -150,6 +163,11 @@ async function reconcileAlarmsWithConfig(): Promise<void> {
 async function initialize(): Promise<void> {
   await seedDefaults()
   const state = await getState()
+  if (state.loginBlockedReason) {
+    await clearAllAlarms()
+    logger.warn(`自动登录已停止，等待手动检查：${state.loginBlockedReason}`)
+    return
+  }
   if (state.notLoggedInSince) {
     await chrome.alarms.create('login-check', { periodInMinutes: 5 })
     logger.warn('启动时仍处于未登录态，继续自检')
@@ -167,6 +185,10 @@ async function seedDefaults(): Promise<void> {
 
 async function checkLogin(): Promise<void> {
   const state = await getState()
+  if (state.loginBlockedReason) {
+    await chrome.alarms.clear('login-check')
+    return
+  }
   if (!state.notLoggedInSince) return
   const config = await getConfig()
   const signPageUrl = `${config.baseUrl.replace(/\/+$/, '')}/plugin.php?id=dsu_paulsign:sign`
@@ -191,6 +213,20 @@ async function runImmediateCheck(trigger: 'startup' | 'manual' | 'alarm' = 'manu
   logger.info(`立即检查 (${trigger})：登录 → 签到 → 领奖`)
 
   const state = await getState()
+  const wasBlocked = Boolean(state.loginBlockedReason)
+  if (wasBlocked && trigger !== 'manual') {
+    const report: CheckReport = {
+      ts: Date.now(),
+      login: 'failed',
+      sign: 'disabled',
+      claim: 'disabled',
+      trigger
+    }
+    await publishReport(report)
+    return report
+  }
+  if (wasBlocked) await clearLoginBlock()
+
   if (state.notLoggedInSince) {
     await setState({ notLoggedInSince: undefined, loginCheckFailCount: undefined })
   }
@@ -220,37 +256,42 @@ async function runImmediateCheck(trigger: 'startup' | 'manual' | 'alarm' = 'manu
     const loginRes = await runLogin()
     if (loginRes !== 'success') {
       logger.error('立即检查：自动登录失败')
-      await markNotLoggedIn()
+      if (loginRes !== 'blocked') await markNotLoggedIn()
       const report: CheckReport = {
         ts: Date.now(),
         login: 'failed',
-        sign: 'failed',
-        claim: 'failed',
+        sign: loginRes === 'blocked' ? 'disabled' : 'failed',
+        claim: loginRes === 'blocked' ? 'disabled' : 'failed',
         trigger
       }
       await publishReport(report)
       return report
     }
     logger.info('立即检查：自动登录成功')
-    const signResult: CheckReport['sign'] = await runSign()
-    const claimResult: CheckReport['claim'] = await runClaim()
-    const report: CheckReport = {
-      ts: Date.now(),
-      login: 'success',
-      sign: signResult,
-      claim: claimResult,
-      trigger
+    if (wasBlocked) {
+      await clearAllAlarms()
+      await createAllAlarms()
     }
-    await publishReport(report)
-    logger.info(`立即检查完成 (${trigger})`, { ...report })
-    return report
+    return runTasksAfterLogin(trigger)
   }
 
   logger.info('立即检查：✓ 登录态有效')
 
-  const signResult: CheckReport['sign'] = await runSign()
-  const claimResult: CheckReport['claim'] = await runClaim()
+  if (wasBlocked) {
+    await clearAllAlarms()
+    await createAllAlarms()
+  }
 
+  return runTasksAfterLogin(trigger)
+}
+
+async function runTasksAfterLogin(
+  trigger: CheckReport['trigger']
+): Promise<CheckReport> {
+  const signResult: CheckReport['sign'] = await runSign()
+  const claimResult: CheckReport['claim'] = signResult === 'disabled'
+    ? 'disabled'
+    : await runClaim()
   const report: CheckReport = {
     ts: Date.now(),
     login: 'success',
