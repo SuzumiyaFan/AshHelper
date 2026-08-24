@@ -2,6 +2,7 @@ import type { Config, LogEntry, State } from '../shared/types'
 import { DEFAULT_CONFIG, DEFAULT_STATE } from '../shared/defaults'
 
 const LOG_MAX = 200
+let stateWriteQueue: Promise<void> = Promise.resolve()
 
 export async function getConfig(): Promise<Config> {
   const { config } = await chrome.storage.local.get('config')
@@ -24,11 +25,19 @@ export async function getState(): Promise<State> {
   }
 }
 
-export async function setState(patch: Partial<State>): Promise<State> {
-  const current = await getState()
-  const next = { ...current, ...patch }
-  await chrome.storage.local.set({ state: next })
-  return next
+export function setState(patch: Partial<State>): Promise<State> {
+  const write = stateWriteQueue.then(async () => {
+    const current = await getState()
+    const next = { ...current, ...patch }
+    await chrome.storage.local.set({ state: next })
+    return next
+  })
+
+  stateWriteQueue = write.then(
+    () => undefined,
+    () => undefined
+  )
+  return write
 }
 
 export async function getLog(): Promise<LogEntry[]> {

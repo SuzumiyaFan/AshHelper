@@ -3,9 +3,9 @@ import { logger } from '../logger'
 import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
+import { withLoginRecovery } from '../login-recovery'
 import { withRetry } from '../retry'
 import { rescheduleClaim } from './claim-schedule'
-import { runLogin } from './login'
 
 const SUCCESS_MARK = '操作完成'
 const NOT_ENOUGH_MARKS = ['未达到最低领取收益标准', '未达到最低收益', '收益不足', '未达标']
@@ -14,10 +14,12 @@ const CLAIM_INTERVAL_HOURS = 5
 
 export type ClaimResult = 'success' | 'notReady' | 'failed' | 'disabled'
 
-type ClaimOutcome = 'success' | 'notReady' | 'error'
+type ClaimOutcome = 'success' | 'notReady' | 'error' | 'blocked'
 
 export async function runClaim(): Promise<ClaimResult> {
   const state = await getState()
+  if (state.loginBlockedReason) return 'disabled'
+
   const now = Date.now()
   const earliest = state.nextClaimEarliestAt ?? 0
 
@@ -46,6 +48,8 @@ export async function runClaim(): Promise<ClaimResult> {
     return 'notReady'
   }
 
+  if (outcome === 'blocked') return 'disabled'
+
   const retryAt = now + 5 * 60 * 1000
   await rescheduleClaim(retryAt)
   logger.warn('claim：本次领取失败，5 分钟后重试')
@@ -55,65 +59,61 @@ export async function runClaim(): Promise<ClaimResult> {
 async function tryClaim(): Promise<ClaimOutcome> {
   const config = await getConfig()
   const claimUrl = `${config.baseUrl.replace(/\/+$/, '')}/plugin.php?id=miner:misc&action=getoutput`
-  const result = await withRetry<ClaimOutcome>(async () => {
-    const formhash = await getFormhash()
-    if (!formhash) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    const fd = new FormData()
-    fd.append('formhash', formhash)
-    fd.append('getoutputsubmit', 'true')
-
-    let html = ''
-    try {
-      const resp = await fetch(claimUrl, {
-        method: 'POST',
-        body: fd,
-        credentials: 'include'
-      })
-      html = await resp.text()
-    } catch (e) {
-      throw FetchError(e)
-    }
-
-    if (isLoginPage(html)) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    if (html.includes(SUCCESS_MARK)) {
-      logger.info('claim：✓ 领取成功')
-      return 'success' as ClaimOutcome
-    }
-
-    const remaining = html.match(REMAINING_REGEX)
-    if (remaining) {
-      logger.info(`claim：✗ 未达标，剩余: ${remaining[0]}`)
-      return 'notReady' as ClaimOutcome
-    }
-
-    if (NOT_ENOUGH_MARKS.some(m => html.includes(m))) {
-      logger.info('claim：✗ 未达到最低领取收益标准，再等下一轮')
-      return 'notReady' as ClaimOutcome
-    }
-
-    if (/\d+\s*(?:分|秒|分钟|秒钟|小时)/.test(html)) {
-      logger.info('claim：✗ 未达标，检测到时间提示但格式未精确匹配')
-      return 'notReady' as ClaimOutcome
-    }
-
-    logger.warn(`claim：未识别响应 (htmlLen=${html.length})`, {
-      head: html.slice(0, 200),
-      tail: html.slice(-200)
-    })
-    throw ParseError('未识别响应内容')
-  }, 3, 60_000)
-  return result ?? 'error'
+  const result = await withRetry<ClaimOutcome>(
+    () => withLoginRecovery(() => executeClaimRequest(claimUrl)),
+    3,
+    60_000
+  )
+  if (result) return result
+  return (await getState()).loginBlockedReason ? 'blocked' : 'error'
 }
 
-async function tryAutoLogin(): Promise<void> {
-  logger.info('claim：检测到登录态失效，尝试自动登录')
-  await runLogin()
+async function executeClaimRequest(claimUrl: string): Promise<ClaimOutcome> {
+  const formhash = await getFormhash()
+  if (!formhash) throw LoginLostError()
+
+  const formData = new FormData()
+  formData.append('formhash', formhash)
+  formData.append('getoutputsubmit', 'true')
+
+  let html = ''
+  try {
+    const response = await fetch(claimUrl, {
+      method: 'POST',
+      body: formData,
+      credentials: 'include'
+    })
+    html = await response.text()
+  } catch (error) {
+    throw FetchError(error)
+  }
+
+  if (isLoginPage(html)) throw LoginLostError()
+
+  if (html.includes(SUCCESS_MARK)) {
+    logger.info('claim：✓ 领取成功')
+    return 'success'
+  }
+
+  const remaining = html.match(REMAINING_REGEX)
+  if (remaining) {
+    logger.info(`claim：✗ 未达标，剩余: ${remaining[0]}`)
+    return 'notReady'
+  }
+
+  if (NOT_ENOUGH_MARKS.some(mark => html.includes(mark))) {
+    logger.info('claim：✗ 未达到最低领取收益标准，再等下一轮')
+    return 'notReady'
+  }
+
+  if (/\d+\s*(?:分|秒|分钟|秒钟|小时)/.test(html)) {
+    logger.info('claim：✗ 未达标，检测到时间提示但格式未精确匹配')
+    return 'notReady'
+  }
+
+  logger.warn(`claim：未识别响应 (htmlLen=${html.length})`, {
+    head: html.slice(0, 200),
+    tail: html.slice(-200)
+  })
+  throw ParseError('未识别响应内容')
 }

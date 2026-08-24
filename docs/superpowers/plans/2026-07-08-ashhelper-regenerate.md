@@ -29,6 +29,7 @@ ashhelper/
 └── src/
     ├── shared/
     │   ├── types.ts                          # Config, State, LogEntry, CheckReport interfaces
+    │   ├── login-view.ts                     # resolve current login card from state/report
     │   └── defaults.ts                       # DEFAULT_CONFIG, DEFAULT_STATE
     ├── background/
     │   ├── errors.ts                         # AppError + factories
@@ -36,6 +37,11 @@ ashhelper/
     │   ├── logger.ts                         # ring-buffer logger writing to storage
     │   ├── storage.ts                        # getConfig/setConfig/getState/setState/getLog/appendLog/clearLog
     │   ├── login-detect.ts                   # isLoginPage, extractFormhash
+    │   ├── login-detect.test.ts              # explicit login-loss regression tests
+    │   ├── login-recovery.ts                 # auto-login once, clear formhash, retry operation once
+    │   ├── login-recovery.test.ts            # recovery and retry-limit tests
+    │   ├── login-response.ts                 # parse credential lockout messages
+    │   ├── login-block.ts                    # persist block, clear alarms, notify
     │   ├── formhash.ts                       # getFormhash (with 30-min session cache)
     │   ├── login-state.ts                    # markNotLoggedIn, checkLogin
     │   ├── errors.ts                         # (above) – re-listed for ordering only
@@ -43,9 +49,9 @@ ashhelper/
     │   ├── search.ts                         # runSearch + parseHits
     │   ├── service-worker.ts                 # MV3 entry point
     │   └── tasks/
-    │       ├── claim.ts                      # runClaim + tryClaim + tryAutoLogin
+    │       ├── claim.ts                      # runClaim + tryClaim
     │       ├── claim-schedule.ts             # rescheduleClaim, initializeClaimSchedule
-    │       ├── sign.ts                       # runSign + trySign + tryAutoLogin + time-zone helpers
+    │       ├── sign.ts                       # runSign + trySign + time-zone helpers
     │       ├── sign-schedule.ts              # rescheduleSign, initializeSignSchedule + timezone-offset helpers
     │       └── login.ts                      # runLogin (auto-login)
     └── options/
@@ -98,14 +104,16 @@ Write `d:\MyFile\AshHelper\package.json`:
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@crxjs/vite-plugin": "^2.0.0-beta.23",
     "@types/chrome": "^0.0.270",
     "@types/node": "^20.19.43",
     "typescript": "^5.5.0",
-    "vite": "^5.4.0"
+    "vite": "^5.4.0",
+    "vitest": "^2.1.9"
   }
 }
 ```
@@ -248,6 +256,7 @@ export interface State {
   dailySignRecord: Record<string, SignStatus>
   notLoggedInSince?: number
   loginCheckFailCount?: number
+  loginBlockedReason?: string
   installId: string
 }
 
@@ -469,10 +478,17 @@ git commit -m "feat: add storage / logger / errors / retry utilities"
 
 - [ ] **Step 4.1: Write `src/background/login-detect.ts`**
 
-The detection rule: presence of `name="formhash"` is a **strong** signal of a logged-in form, so a logged-in page that just happens to expose a formhash must not be classified as a login page. Conversely, the absence of `formhash` plus the presence of `<form name="login">`, `name="loginfield"`, `>登 录<`, or a logging action URL, means it's a login page.
+Login-form structure is strongest. Otherwise a valid `formhash` proves the authenticated task page and suppresses hidden login-hint text. Explicit login-lost messages are checked only when no formhash exists.
 
 ```typescript
-const LOGIN_PATTERNS: RegExp[] = [
+const EXPLICIT_LOGIN_LOST_PATTERNS: RegExp[] = [
+  /请先登录/,
+  /需要先登录/,
+  /尚未登录/,
+  /登录后才能/
+]
+
+const LOGIN_FORM_PATTERNS: RegExp[] = [
   /<form[^>]+name=["']login["']/i,
   /<input[^>]+name=["']loginfield["']/i,
   />登[ ]*录</,
@@ -482,13 +498,19 @@ const LOGIN_PATTERNS: RegExp[] = [
 const FORM_HASH_REGEX = /name=["']formhash["']\s+value=["']([a-f0-9]{8})["']/i
 
 export function isLoginPage(html: string): boolean {
+  if (LOGIN_FORM_PATTERNS.some(pattern => pattern.test(html))) return true
   if (FORM_HASH_REGEX.test(html)) return false
-  return LOGIN_PATTERNS.some(p => p.test(html))
+  return EXPLICIT_LOGIN_LOST_PATTERNS.some(pattern => pattern.test(html))
 }
 
 export function extractFormhash(html: string): string | null {
   const m = html.match(FORM_HASH_REGEX)
   return m ? m[1] : null
+}
+
+export function isAuthenticatedPage(html: string): boolean {
+  if (LOGIN_FORM_PATTERNS.some(pattern => pattern.test(html))) return false
+  return extractFormhash(html) !== null
 }
 ```
 
@@ -641,9 +663,9 @@ import { logger } from '../logger'
 import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
+import { withLoginRecovery } from '../login-recovery'
 import { withRetry } from '../retry'
 import { rescheduleClaim } from './claim-schedule'
-import { runLogin } from './login'
 
 const SUCCESS_MARK = '操作完成'
 const NOT_ENOUGH_MARKS = ['未达到最低领取收益标准', '未达到最低收益', '收益不足', '未达标']
@@ -693,73 +715,68 @@ export async function runClaim(): Promise<ClaimResult> {
 async function tryClaim(): Promise<ClaimOutcome> {
   const config = await getConfig()
   const claimUrl = `${config.baseUrl.replace(/\/+$/, '')}/plugin.php?id=miner:misc&action=getoutput`
-  const result = await withRetry<ClaimOutcome>(async () => {
-    const formhash = await getFormhash()
-    if (!formhash) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    const fd = new FormData()
-    fd.append('formhash', formhash)
-    fd.append('getoutputsubmit', 'true')
-
-    let html = ''
-    try {
-      const resp = await fetch(claimUrl, {
-        method: 'POST',
-        body: fd,
-        credentials: 'include'
-      })
-      html = await resp.text()
-    } catch (e) {
-      throw FetchError(e)
-    }
-
-    if (isLoginPage(html)) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    if (html.includes(SUCCESS_MARK)) {
-      logger.info('claim：✓ 领取成功')
-      return 'success' as ClaimOutcome
-    }
-
-    const remaining = html.match(REMAINING_REGEX)
-    if (remaining) {
-      logger.info(`claim：✗ 未达标，剩余: ${remaining[0]}`)
-      return 'notReady' as ClaimOutcome
-    }
-
-    if (NOT_ENOUGH_MARKS.some(m => html.includes(m))) {
-      logger.info('claim：✗ 未达到最低领取收益标准，再等下一轮')
-      return 'notReady' as ClaimOutcome
-    }
-
-    if (/\d+\s*(?:分|秒|分钟|秒钟|小时)/.test(html)) {
-      logger.info('claim：✗ 未达标，检测到时间提示但格式未精确匹配')
-      return 'notReady' as ClaimOutcome
-    }
-
-    logger.warn(`claim：未识别响应 (htmlLen=${html.length})`, {
-      head: html.slice(0, 200),
-      tail: html.slice(-200)
-    })
-    throw ParseError('未识别响应内容')
-  }, 3, 60_000)
+  const result = await withRetry<ClaimOutcome>(
+    () => withLoginRecovery(() => executeClaimRequest(claimUrl)),
+    3,
+    60_000
+  )
   return result ?? 'error'
 }
 
-async function tryAutoLogin(): Promise<void> {
-  logger.info('claim：检测到登录态失效，尝试自动登录')
-  await runLogin()
+async function executeClaimRequest(claimUrl: string): Promise<ClaimOutcome> {
+  const formhash = await getFormhash()
+  if (!formhash) throw LoginLostError()
+
+  const formData = new FormData()
+  formData.append('formhash', formhash)
+  formData.append('getoutputsubmit', 'true')
+
+  let html = ''
+  try {
+    const response = await fetch(claimUrl, {
+      method: 'POST',
+      body: formData,
+      credentials: 'include'
+    })
+    html = await response.text()
+  } catch (error) {
+    throw FetchError(error)
+  }
+
+  if (isLoginPage(html)) throw LoginLostError()
+
+  if (html.includes(SUCCESS_MARK)) {
+    logger.info('claim：✓ 领取成功')
+    return 'success'
+  }
+
+  const remaining = html.match(REMAINING_REGEX)
+  if (remaining) {
+    logger.info(`claim：✗ 未达标，剩余: ${remaining[0]}`)
+    return 'notReady'
+  }
+
+  if (NOT_ENOUGH_MARKS.some(mark => html.includes(mark))) {
+    logger.info('claim：✗ 未达到最低领取收益标准，再等下一轮')
+    return 'notReady'
+  }
+
+  if (/\d+\s*(?:分|秒|分钟|秒钟|小时)/.test(html)) {
+    logger.info('claim：✗ 未达标，检测到时间提示但格式未精确匹配')
+    return 'notReady'
+  }
+
+  logger.warn(`claim：未识别响应 (htmlLen=${html.length})`, {
+    head: html.slice(0, 200),
+    tail: html.slice(-200)
+  })
+  throw ParseError('未识别响应内容')
 }
 ```
 
-- [ ] **Step 5.3: Type-check (use a stub `login.ts` to break the cycle)**
+- [ ] **Step 5.3: Add single-use login recovery and a temporary login stub**
 
-`claim.ts` imports from `./login` which we have not built yet. Create a **stub** so the type-checker doesn't fail:
+`login-recovery.ts` imports `runLogin`, which is implemented fully in Task 7. Create a temporary stub first:
 
 Write `src/background/tasks/login.ts` (temporary, will be overwritten in Task 7):
 
@@ -769,13 +786,39 @@ export async function runLogin(): Promise<'success' | 'failed' | 'noCredentials'
 }
 ```
 
+Write `src/background/login-recovery.ts`:
+
+```typescript
+import { AppError } from './errors'
+import { clearFormhashCache } from './formhash'
+import { logger } from './logger'
+import { runLogin } from './tasks/login'
+
+export async function withLoginRecovery<T>(execute: () => Promise<T>): Promise<T> {
+  try {
+    return await execute()
+  } catch (error) {
+    if (!(error instanceof AppError) || error.code !== 'LOGIN_LOST') throw error
+
+    logger.info('检测到登录态失效，尝试自动登录')
+    const loginResult = await runLogin()
+    if (loginResult !== 'success') throw error
+
+    await clearFormhashCache()
+    logger.info('自动登录成功，立即重试当前任务')
+    return execute()
+  }
+}
+```
+
 Run: `npx tsc --noEmit`
 Expected: zero errors.
 
 - [ ] **Step 5.4: Commit**
 
 ```bash
-git add src/background/tasks/claim.ts src/background/tasks/claim-schedule.ts && \
+git add src/background/login-recovery.ts src/background/tasks/claim.ts \
+        src/background/tasks/claim-schedule.ts src/background/tasks/login.ts && \
 git commit -m "feat: claim task with dynamic rescheduling"
 ```
 
@@ -907,9 +950,9 @@ import { logger } from '../logger'
 import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
+import { withLoginRecovery } from '../login-recovery'
 import { withRetry } from '../retry'
 import { rescheduleSign, nextSignTarget } from './sign-schedule'
-import { runLogin } from './login'
 import type { SignStatus } from '../../shared/types'
 
 const SUCCESS_MARKS = [
@@ -956,55 +999,50 @@ export async function runSign(): Promise<SignResult> {
 async function trySign(): Promise<SignResult> {
   const config = await getConfig()
   const signUrl = `${config.baseUrl.replace(/\/+$/, '')}/plugin.php?id=dsu_paulsign:sign&operation=qiandao&infloat=1&inajax=1`
-  const result = await withRetry<SignResult>(async () => {
-    const formhash = await getFormhash()
-    if (!formhash) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    const body = new URLSearchParams({ formhash, qdxq: 'yl' })
-
-    let html = ''
-    try {
-      const resp = await fetch(signUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body,
-        credentials: 'include'
-      })
-      html = await resp.text()
-    } catch (e) {
-      throw FetchError(e)
-    }
-
-    if (isLoginPage(html)) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    if (SUCCESS_MARKS.some(m => html.includes(m))) {
-      logger.info(`sign：✓ 签到成功`)
-      return 'success' as SignResult
-    }
-
-    if (FAILURE_MARKS.some(m => html.includes(m))) {
-      logger.warn('sign：✗ 站点返回失败标识')
-      return 'failed' as SignResult
-    }
-
-    logger.warn(`sign：未识别响应 (htmlLen=${html.length})`, {
-      head: html.slice(0, 200),
-      tail: html.slice(-200)
-    })
-    throw ParseError('签到响应未识别')
-  }, 3, 60_000)
+  const result = await withRetry<SignResult>(
+    () => withLoginRecovery(() => executeSignRequest(signUrl)),
+    3,
+    60_000
+  )
   return result ?? 'failed'
 }
 
-async function tryAutoLogin(): Promise<void> {
-  logger.info('sign：检测到登录态失效，尝试自动登录')
-  await runLogin()
+async function executeSignRequest(signUrl: string): Promise<SignResult> {
+  const formhash = await getFormhash()
+  if (!formhash) throw LoginLostError()
+
+  const body = new URLSearchParams({ formhash, qdxq: 'yl' })
+
+  let html = ''
+  try {
+    const resp = await fetch(signUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+      credentials: 'include'
+    })
+    html = await resp.text()
+  } catch (e) {
+    throw FetchError(e)
+  }
+
+  if (isLoginPage(html)) throw LoginLostError()
+
+  if (SUCCESS_MARKS.some(mark => html.includes(mark))) {
+    logger.info('sign：✓ 签到成功')
+    return 'success'
+  }
+
+  if (FAILURE_MARKS.some(mark => html.includes(mark))) {
+    logger.warn('sign：✗ 站点返回失败标识')
+    return 'failed'
+  }
+
+  logger.warn(`sign：未识别响应 (htmlLen=${html.length})`, {
+    head: html.slice(0, 200),
+    tail: html.slice(-200)
+  })
+  throw ParseError('签到响应未识别')
 }
 
 function pruneRecord(
@@ -1059,6 +1097,8 @@ import { getConfig, setState } from '../storage'
 import { logger } from '../logger'
 import { withRetry } from '../retry'
 import { FetchError } from '../errors'
+import { clearFormhashCache } from '../formhash'
+import { isAuthenticatedPage } from '../login-detect'
 
 const FORM_HASH_REGEX = /name=["']formhash["']\s+value=["']([a-f0-9]{8})["']/i
 
@@ -1075,6 +1115,7 @@ export async function runLogin(): Promise<LoginResult> {
   const loginPageUrl = `${base}/member.php?mod=logging&action=login`
   const loginApi = `${base}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1`
   const homeUrl = `${base}/forum.php`
+  const verifyUrl = `${base}/plugin.php?id=dsu_paulsign:sign`
 
   const result = await withRetry<boolean>(async () => {
     const formhash = await fetchLoginFormhash(loginPageUrl)
@@ -1115,7 +1156,7 @@ export async function runLogin(): Promise<LoginResult> {
 
     await resp.text().catch(() => '')
 
-    const verified = await verifyLoggedIn(homeUrl)
+    const verified = await verifyLoggedIn(verifyUrl)
     if (!verified) {
       logger.warn('login：POST 成功但仍处于未登录态（密码或 formhash 可能错）')
       return false
@@ -1124,6 +1165,7 @@ export async function runLogin(): Promise<LoginResult> {
   }, 2, 30_000)
 
   if (result === true) {
+    await clearFormhashCache()
     await setState({ lastLoginAt: Date.now(), notLoggedInSince: undefined, loginCheckFailCount: undefined })
     logger.info('login：✓ 自动登录成功')
     return 'success'
@@ -1151,23 +1193,26 @@ async function fetchLoginFormhash(url: string): Promise<string | null> {
   return m ? m[1] : null
 }
 
-async function verifyLoggedIn(homeUrl: string): Promise<boolean> {
+async function verifyLoggedIn(verifyUrl: string): Promise<boolean> {
   try {
-    const resp = await fetch(homeUrl, {
+    const resp = await fetch(verifyUrl, {
       credentials: 'include',
       headers: { accept: 'text/html,*/*;q=0.8' }
     })
     const html = await resp.text()
-    return !isLoginPageHtml(html)
-  } catch {
+    const isAuthenticated = isAuthenticatedPage(html)
+    if (!isAuthenticated) {
+      logger.warn('login：登录后验证失败，签到页无有效登录态', {
+        htmlLen: html.length,
+        head: html.slice(0, 200),
+        tail: html.slice(-200)
+      })
+    }
+    return isAuthenticated
+  } catch (error) {
+    logger.warn('login：登录后验证请求失败', { error: String(error) })
     return false
   }
-}
-
-function isLoginPageHtml(html: string): boolean {
-  return /<form[^>]+name=["']login["']/i.test(html) ||
-    /<input[^>]+name=["']loginfield["']/i.test(html) ||
-    /action=["']\.?\/member\.php\?mod=logging&action=login["']/i.test(html)
 }
 ```
 
@@ -2873,6 +2918,7 @@ src/
 │   ├── search.ts           # 论坛搜索
 │   ├── alarms.ts           # 三个 alarm 的创建/清理
 │   ├── login-detect.ts     # 登录页特征检测
+│   ├── login-recovery.ts   # 自动登录后清缓存并立即重试一次
 │   ├── login-state.ts      # markNotLoggedIn / checkLogin
 │   ├── formhash.ts         # 抓取 + 30 分钟会话缓存
 │   ├── errors.ts           # AppError + 工厂
@@ -2904,9 +2950,120 @@ git add README.md && git commit -m "docs: README"
 
 ---
 
-## Task 15: Final Build Verification
+## Task 15: Credential Lockout + Manual Recovery
 
-- [ ] **Step 15.1: Clean install + production build**
+**Files:**
+- Create: `src/background/login-response.ts`
+- Create: `src/background/login-block.ts`
+- Create: `src/shared/login-view.ts`
+- Modify: `src/shared/types.ts`
+- Modify: `src/background/tasks/login.ts`
+- Modify: `src/background/service-worker.ts`
+- Modify: `src/background/tasks/sign.ts`
+- Modify: `src/background/tasks/claim.ts`
+- Modify: `src/options/options.ts`
+
+- [ ] **Step 15.1: Parse credential errors**
+
+```typescript
+const BLOCKED_LOGIN_PATTERNS = [
+  /密码错误次数过多[^<\r\n]*/,
+  /密码错误/
+]
+
+export function extractLoginBlockedReason(responseText: string): string | null {
+  const cdata = responseText.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)?.[1] ?? responseText
+  const message = cdata.split(/<script\b/i, 1)[0].replace(/<[^>]+>/g, '').trim()
+  const match = BLOCKED_LOGIN_PATTERNS
+    .map(pattern => message.match(pattern)?.[0]?.trim())
+    .find(Boolean)
+  return match ?? null
+}
+```
+
+- [ ] **Step 15.2: Persist the block and stop automatic work**
+
+```typescript
+import { logger } from './logger'
+import { setState } from './storage'
+
+export async function blockAutoLogin(reason: string): Promise<void> {
+  await setState({ loginBlockedReason: reason })
+  await chrome.alarms.clear('login-check')
+  await chrome.alarms.clear('sign')
+  await chrome.alarms.clear('claim')
+  logger.error(`自动登录已停止：${reason}`)
+  await chrome.notifications.create('login-blocked', {
+    type: 'basic',
+    iconUrl: chrome.runtime.getURL('public/icons/icon128.png'),
+    title: 'AshHelper 自动登录已停止',
+    message: `${reason}。请修正凭据后手动执行立即检查。`
+  })
+}
+
+export async function clearLoginBlock(): Promise<void> {
+  await setState({ loginBlockedReason: undefined })
+}
+```
+
+In `runLogin()`, inspect the POST response with `extractLoginBlockedReason()`. If it returns a message, call `blockAutoLogin()` and return `'blocked'`. On success clear `loginBlockedReason`.
+
+- [ ] **Step 15.3: Gate automatic entry points**
+
+For startup, alarm, `login-check`, config-triggered checks, and `initialize()`: if `state.loginBlockedReason` exists, clear alarms and return without fetching. Only `runImmediateCheck('manual')` calls `clearLoginBlock()` and permits one attempt. If that attempt returns `'blocked'`, publish a report with login `failed`, sign/claim `disabled`, and do not call `markNotLoggedIn()`.
+
+After manual recovery succeeds, call `clearAllAlarms()` then `createAllAlarms()`. In sign/claim, if login recovery returns null and `loginBlockedReason` exists, return `disabled` without scheduling another retry. `rescheduleSign()` and `rescheduleClaim()` must check the block both before creation and immediately afterward; the post-create check clears a newly created alarm to close the concurrent-task race. If sign returns `disabled`, immediate check must skip claim.
+
+Serialize `setState()` read-modify-write operations through a module-level promise queue so task schedule writes cannot overwrite `loginBlockedReason`. `withLoginRecovery()` must check the persistent block before initial execution, before calling `runLogin()`, and before retrying the task; throw a non-retryable `LOGIN_BLOCKED` error when blocked.
+
+- [ ] **Step 15.4: Resolve the Options login card from persistent state**
+
+```typescript
+import type { CheckReport, State } from './types'
+
+export function resolveLoginView({
+  state,
+  report
+}: {
+  state: State
+  report: CheckReport | null
+}): {
+  status: CheckReport['login']
+  meta: string
+} {
+  if (state.loginBlockedReason) {
+    return {
+      status: 'failed',
+      meta: `自动登录已停止：${state.loginBlockedReason}`
+    }
+  }
+  if (state.lastLoginAt && (!report || state.lastLoginAt > report.ts)) {
+    return {
+      status: 'success',
+      meta: `最近登录：${new Date(state.lastLoginAt).toLocaleString()}`
+    }
+  }
+  return { status: report?.login ?? 'skipped', meta: '' }
+}
+```
+
+Call this after `applyReport()` in `refreshAll()`. Render `loginBlockedReason` in the top alert; existing `storage.onChanged` then refreshes successful/blocked login state immediately.
+
+- [ ] **Step 15.5: Run regression tests**
+
+Create tests for the exact XML lockout response, alarm clearing, manual block clearing, and login-view priority. Run:
+
+```powershell
+npm test
+```
+
+Expected: all tests pass.
+
+---
+
+## Task 16: Final Build Verification
+
+- [ ] **Step 16.1: Clean install + production build**
 
 ```bash
 rm -rf node_modules dist
@@ -2941,7 +3098,7 @@ Zero TS errors and a `dist/` directory containing:
 - `dist/public/icons/icon48.png`
 - `dist/public/icons/icon128.png`
 
-- [ ] **Step 15.2: Smoke-test in Chrome (manual)**
+- [ ] **Step 16.2: Smoke-test in Chrome (manual)**
 
 1. Open `chrome://extensions/`, enable Developer Mode, click "Load unpacked", select `dist/`.
 2. The Options page opens. Configure username + password + base URL, toggle the master switch off then on.
@@ -2952,7 +3109,7 @@ Zero TS errors and a `dist/` directory containing:
 
 If everything fires, regeneration is complete.
 
-- [ ] **Step 15.3: Final tag (optional)**
+- [ ] **Step 16.3: Final tag (optional)**
 
 ```bash
 git tag v0.1.0
@@ -2972,6 +3129,8 @@ Every behaviour in the original codebase maps to a task:
 | Dynamic alarm rescheduling for claim / sign | 5, 6 |
 | Timezone-correct next-sign target (avoid "today UTC + 24h" off-by-8h bug) | 6 (uses `nextSignTarget(timeZone, now)` from sign-schedule.ts) |
 | Auto-login (no toggle) on login-lost | 7 |
+| Explicit login-loss text detection and one immediate retry after recovery | 4, 5, 6, 7 |
+| Credential lockout stops self-check until manual retry and refreshes Options | 15 |
 | Pause + degraded-mode login check + desktop notifications | 8, 11 |
 | Manual "立即检查" with `CheckReport` | 11, 13 |
 | Storage of log (200 entries) | 3 |

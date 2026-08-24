@@ -3,9 +3,9 @@ import { logger } from '../logger'
 import { getFormhash } from '../formhash'
 import { LoginLostError, ParseError, FetchError } from '../errors'
 import { isLoginPage } from '../login-detect'
+import { withLoginRecovery } from '../login-recovery'
 import { withRetry } from '../retry'
 import { rescheduleSign, nextSignTarget } from './sign-schedule'
-import { runLogin } from './login'
 import type { SignStatus } from '../../shared/types'
 
 const SUCCESS_MARKS = [
@@ -23,6 +23,8 @@ export type SignResult = 'success' | 'already' | 'failed' | 'disabled'
 export async function runSign(): Promise<SignResult> {
   const today = todayInZone((await getConfig()).timezone)
   const state = await getState()
+  if (state.loginBlockedReason) return 'disabled'
+
   if (state.dailySignRecord[today] === 'success') {
     logger.debug(`sign：${today} 已签到，跳过`)
     return 'already'
@@ -52,55 +54,51 @@ export async function runSign(): Promise<SignResult> {
 async function trySign(): Promise<SignResult> {
   const config = await getConfig()
   const signUrl = `${config.baseUrl.replace(/\/+$/, '')}/plugin.php?id=dsu_paulsign:sign&operation=qiandao&infloat=1&inajax=1`
-  const result = await withRetry<SignResult>(async () => {
-    const formhash = await getFormhash()
-    if (!formhash) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    const body = new URLSearchParams({ formhash, qdxq: 'yl' })
-
-    let html = ''
-    try {
-      const resp = await fetch(signUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body,
-        credentials: 'include'
-      })
-      html = await resp.text()
-    } catch (e) {
-      throw FetchError(e)
-    }
-
-    if (isLoginPage(html)) {
-      await tryAutoLogin()
-      throw LoginLostError()
-    }
-
-    if (SUCCESS_MARKS.some(m => html.includes(m))) {
-      logger.info(`sign：✓ 签到成功`)
-      return 'success' as SignResult
-    }
-
-    if (FAILURE_MARKS.some(m => html.includes(m))) {
-      logger.warn('sign：✗ 站点返回失败标识')
-      return 'failed' as SignResult
-    }
-
-    logger.warn(`sign：未识别响应 (htmlLen=${html.length})`, {
-      head: html.slice(0, 200),
-      tail: html.slice(-200)
-    })
-    throw ParseError('签到响应未识别')
-  }, 3, 60_000)
-  return result ?? 'failed'
+  const result = await withRetry<SignResult>(
+    () => withLoginRecovery(() => executeSignRequest(signUrl)),
+    3,
+    60_000
+  )
+  if (result) return result
+  return (await getState()).loginBlockedReason ? 'disabled' : 'failed'
 }
 
-async function tryAutoLogin(): Promise<void> {
-  logger.info('sign：检测到登录态失效，尝试自动登录')
-  await runLogin()
+async function executeSignRequest(signUrl: string): Promise<SignResult> {
+  const formhash = await getFormhash()
+  if (!formhash) throw LoginLostError()
+
+  const body = new URLSearchParams({ formhash, qdxq: 'yl' })
+
+  let html = ''
+  try {
+    const resp = await fetch(signUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+      credentials: 'include'
+    })
+    html = await resp.text()
+  } catch (e) {
+    throw FetchError(e)
+  }
+
+  if (isLoginPage(html)) throw LoginLostError()
+
+  if (SUCCESS_MARKS.some(mark => html.includes(mark))) {
+    logger.info('sign：✓ 签到成功')
+    return 'success'
+  }
+
+  if (FAILURE_MARKS.some(mark => html.includes(mark))) {
+    logger.warn('sign：✗ 站点返回失败标识')
+    return 'failed'
+  }
+
+  logger.warn(`sign：未识别响应 (htmlLen=${html.length})`, {
+    head: html.slice(0, 200),
+    tail: html.slice(-200)
+  })
+  throw ParseError('签到响应未识别')
 }
 
 function pruneRecord(

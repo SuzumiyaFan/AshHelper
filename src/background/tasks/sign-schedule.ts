@@ -6,12 +6,22 @@ const SIGN_TARGET_HOUR = 0
 const SIGN_TARGET_MINUTE = 5
 
 export async function rescheduleSign(targetTs: number): Promise<void> {
+  if ((await getState()).loginBlockedReason) {
+    await chrome.alarms.clear('sign')
+    return
+  }
+
   const now = Date.now()
   const delayMs = Math.max(MIN_DELAY_MS, targetTs - now)
 
   await chrome.alarms.clear('sign')
   await chrome.alarms.create('sign', { delayInMinutes: delayMs / 60_000 })
   await setState({ nextSignAt: targetTs })
+  if ((await getState()).loginBlockedReason) {
+    await chrome.alarms.clear('sign')
+    return
+  }
+
   logger.info('sign alarm 已重排', {
     delayMinutes: Math.ceil(delayMs / 60_000),
     target: new Date(targetTs).toISOString()
